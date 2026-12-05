@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomInt } from "node:crypto";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { readFile } from "node:fs/promises";
@@ -35,8 +36,30 @@ export function getPrefix(guildId?: string | null): string {
   return (guildId ? store.prefixes[guildId] : undefined) ?? DEFAULT_PREFIX;
 }
 
-export function flushExtras() {
+export async function flushExtras() {
   saveNow();
+  await pushRemote(true);
+  for (let wait = 0; wait < 50 && pushing; wait += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+export function saveBotState(state: Record<string, any>) {
+  store.botState = state;
+  scheduleSave();
+}
+
+export function loadBotState(): Record<string, any> {
+  return store.botState ?? {};
+}
+
+export function getStorageStatus() {
+  return {
+    mode: remoteEnabled ? "remote-database" : "local-file (lost on Render restarts)",
+    remoteReady,
+    lastRemoteSave: lastRemoteSaveAt ? new Date(lastRemoteSaveAt).toISOString() : null,
+    lastRemoteError,
+  };
 }
 
 let extrasClient: Client | null = null;
@@ -341,6 +364,7 @@ type Store = {
   >;
   autoroles: Record<string, { humans: string[]; bots: string[] }>;
   autoReacts: Record<string, string[]>;
+  botState: Record<string, any>;
 };
 
 const dataFile =
@@ -370,10 +394,140 @@ function emptyStore(): Store {
     reactionRoles: {},
     autoroles: {},
     autoReacts: {},
+    botState: {},
   };
 }
 
+// ---- optional remote database (Upstash Redis REST, free tier, no extra npm package) ----
+const remoteUrl = process.env["UPSTASH_REDIS_REST_URL"]?.trim().replace(/\/+$/, "");
+const remoteToken = process.env["UPSTASH_REDIS_REST_TOKEN"]?.trim();
+const remoteKey = process.env["ZAIR_DATA_KEY"]?.trim() || "zair-data";
+const remoteEnabled = Boolean(remoteUrl && remoteToken);
+const remotePushIntervalMs = 60_000;
+let remoteReady = false; // only true after the saved data was read successfully
+let lastRemoteSaveAt = 0;
+let lastRemoteError: string | null = null;
+let lastPushedJson = "";
+let pushing = false;
+let pushAgain = false;
+let lastPushAttempt = 0;
+let remoteTimer: NodeJS.Timeout | null = null;
+
+function encodeStore(json: string) {
+  return `gz:${gzipSync(json).toString("base64")}`;
+}
+
+function decodeStore(value: string) {
+  return value.startsWith("gz:")
+    ? gunzipSync(Buffer.from(value.slice(3), "base64")).toString("utf8")
+    : value;
+}
+
+async function remoteLoad(): Promise<string | null> {
+  const response = await fetch(`${remoteUrl}/get/${encodeURIComponent(remoteKey)}`, {
+    headers: { Authorization: `Bearer ${remoteToken}` },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  const data = (await response.json()) as { result?: string | null };
+  return typeof data.result === "string" ? decodeStore(data.result) : null;
+}
+
+async function remoteSave(json: string) {
+  const response = await fetch(`${remoteUrl}/set/${encodeURIComponent(remoteKey)}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${remoteToken}` },
+    body: encodeStore(json),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+}
+
+async function pushRemote(force = false) {
+  if (!remoteEnabled || !remoteReady) {
+    return;
+  }
+  if (!force && Date.now() - lastPushAttempt < remotePushIntervalMs) {
+    // Too soon: make sure the latest changes still get pushed a little later.
+    if (!remoteTimer) {
+      remoteTimer = setTimeout(
+        () => {
+          remoteTimer = null;
+          void pushRemote(true);
+        },
+        remotePushIntervalMs - (Date.now() - lastPushAttempt) + 500,
+      );
+      remoteTimer.unref();
+    }
+    return;
+  }
+  const json = JSON.stringify(store);
+  if (json === lastPushedJson) {
+    return;
+  }
+  if (pushing) {
+    pushAgain = true;
+    return;
+  }
+  pushing = true;
+  lastPushAttempt = Date.now();
+  try {
+    await remoteSave(json);
+    lastPushedJson = json;
+    lastRemoteSaveAt = Date.now();
+    lastRemoteError = null;
+  } catch (error) {
+    lastRemoteError = error instanceof Error ? error.message : String(error);
+    logger.warn({ err: error }, "Could not save ZAIR data to the remote database (will retry)");
+  } finally {
+    pushing = false;
+    if (pushAgain) {
+      pushAgain = false;
+      void pushRemote();
+    }
+  }
+}
+
 async function loadStore() {
+  let loaded = false;
+
+  if (remoteEnabled) {
+    for (let attempt = 1; attempt <= 3 && !loaded; attempt += 1) {
+      try {
+        const raw = await remoteLoad();
+        if (raw) {
+          store = { ...emptyStore(), ...(JSON.parse(raw) as Partial<Store>) };
+          logger.info({ guilds: Object.keys(store.botState?.security ?? {}).length }, "ZAIR data loaded from the remote database");
+        } else {
+          logger.info("Remote database is empty; starting fresh (data will be saved there)");
+        }
+        lastPushedJson = raw ? JSON.stringify(store) : "";
+        remoteReady = true;
+        loaded = true;
+      } catch (error) {
+        lastRemoteError = error instanceof Error ? error.message : String(error);
+        logger.warn({ err: error, attempt }, "Could not read ZAIR data from the remote database");
+        await new Promise((resolve) => setTimeout(resolve, 2_000));
+      }
+    }
+    if (!loaded) {
+      logger.error(
+        "Remote database unreachable at startup: NOT overwriting it. Using the local file only until the next restart.",
+      );
+    }
+  } else {
+    logger.warn(
+      "No remote database configured (UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN). Data is only kept in a local file, which Render free wipes on restart.",
+    );
+  }
+
+  if (loaded && remoteReady) {
+    return;
+  }
   try {
     const raw = await readFile(dataFile, "utf8");
     store = { ...emptyStore(), ...(JSON.parse(raw) as Partial<Store>) };
@@ -383,6 +537,7 @@ async function loadStore() {
 }
 
 function saveNow() {
+  void pushRemote();
   try {
     mkdirSync(path.dirname(dataFile), { recursive: true });
     writeFileSync(dataFile, JSON.stringify(store));

@@ -33,7 +33,10 @@ import { logger } from "./logger";
 import {
   cmdPrefix,
   flushExtras,
+  getStorageStatus,
+  loadBotState,
   loadPremiumSnapshot,
+  saveBotState,
   savePremiumSnapshot,
   setPremiumLookup,
   getPrefix,
@@ -125,6 +128,7 @@ export function getBotStatus() {
     lastError: diagnostics.lastError,
     lastDisconnectCode: diagnostics.lastDisconnectCode,
     hint: diagnostics.hint,
+    storage: getStorageStatus(),
     apiProbe: diagnostics.apiProbe,
     rateLimit: diagnostics.rateLimit,
     rateLimitedUntil: diagnostics.rateLimitedUntil,
@@ -133,7 +137,8 @@ export function getBotStatus() {
 
 export async function stopRazeBot() {
   botReady = false;
-  flushExtras();
+  persistBotStateIfChanged();
+  await flushExtras();
   if (activeClient) {
     try {
       await activeClient.destroy();
@@ -2488,6 +2493,79 @@ function schedulePremiumExpiry(
     Math.min(remainingMs, maxTimerMs),
   );
   premiumExpiryTimers.set(userId, timer);
+}
+
+function snapshotBotState() {
+  return {
+    autoModDisabled: [...autoModDisabledGuilds],
+    security: Object.fromEntries(
+      [...guildSecurityStates].map(([guildId, state]) => [
+        guildId,
+        {
+          enabled: state.enabled,
+          whitelist: [...state.whitelist],
+          extraOwners: [...state.extraOwners],
+        },
+      ]),
+    ),
+    tickets: Object.fromEntries(ticketConfigs),
+    noPrefix: Object.fromEntries(
+      [...noPrefixGrants].map(([userId, expiresAt]) => [userId, expiresAt.getTime()]),
+    ),
+    welcomer: Object.fromEntries(welcomerChannels),
+    leaver: Object.fromEntries(leaverChannels),
+  };
+}
+
+let lastBotStateJson = "";
+
+function persistBotStateIfChanged() {
+  const snapshot = snapshotBotState();
+  const json = JSON.stringify(snapshot);
+  if (json === lastBotStateJson) {
+    return;
+  }
+  lastBotStateJson = json;
+  saveBotState(snapshot);
+}
+
+function restoreBotState() {
+  const saved = loadBotState();
+
+  for (const guildId of saved["autoModDisabled"] ?? []) {
+    autoModDisabledGuilds.add(guildId);
+  }
+  for (const [guildId, state] of Object.entries<any>(saved["security"] ?? {})) {
+    guildSecurityStates.set(guildId, {
+      enabled: Boolean(state.enabled),
+      whitelist: new Set<string>(state.whitelist ?? []),
+      extraOwners: new Set<string>(state.extraOwners ?? []),
+    });
+  }
+  for (const [guildId, config] of Object.entries<any>(saved["tickets"] ?? {})) {
+    ticketConfigs.set(guildId, config);
+  }
+  for (const [userId, expiresAt] of Object.entries<any>(saved["noPrefix"] ?? {})) {
+    if (typeof expiresAt === "number" && expiresAt > Date.now()) {
+      noPrefixGrants.set(userId, new Date(expiresAt));
+    }
+  }
+  for (const [guildId, channelId] of Object.entries<any>(saved["welcomer"] ?? {})) {
+    welcomerChannels.set(guildId, channelId);
+  }
+  for (const [guildId, channelId] of Object.entries<any>(saved["leaver"] ?? {})) {
+    leaverChannels.set(guildId, channelId);
+  }
+
+  lastBotStateJson = JSON.stringify(snapshotBotState());
+  logger.info(
+    {
+      securityGuilds: guildSecurityStates.size,
+      ticketGuilds: ticketConfigs.size,
+      welcomerGuilds: welcomerChannels.size,
+    },
+    "ZAIR saved settings restored",
+  );
 }
 
 function activePremiumTier(userId: string): number | null {
@@ -4968,7 +5046,9 @@ export async function startRazeBot() {
   activeClient = client;
   await initExtras(client);
   setPremiumLookup(activePremiumTier);
+  restoreBotState();
   restorePremium(client);
+  setInterval(persistBotStateIfChanged, 5_000);
 
   client.on(Events.Error, (error) => {
     recordError(error);
