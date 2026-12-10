@@ -566,6 +566,7 @@ function buildCategoryDetails(): Record<
       `${whiteDotEmoji} \`${cmdPrefix()}inrole @role\` - (List members who have a role) • \`${cmdPrefix()}inr\``,
       `${whiteDotEmoji} \`${cmdPrefix()}banlist\` - (Show banned users, Ban Members) • \`${cmdPrefix()}bl\``,
       `${whiteDotEmoji} \`${cmdPrefix()}pin / ${cmdPrefix()}unpin\` - (Pin or unpin a replied message) • \`${cmdPrefix()}up\``,
+      `${whiteDotEmoji} \`${cmdPrefix()}stick add/edit/remove <text>\` - (Keep a message stuck at the bottom of a channel, Manage Messages) • \`${cmdPrefix()}sticky\``,
       `${whiteDotEmoji} \`${cmdPrefix()}purge <1-100> [@user]\` - (Delete messages, Manage Messages) • \`${cmdPrefix()}clear\``,
       `${whiteDotEmoji} \`${cmdPrefix()}gstart <time> <winners> <prize>\` - (Start a giveaway, Manage Server) • \`${cmdPrefix()}gwy\``,
       `${whiteDotEmoji} \`${cmdPrefix()}gend <message id>\` - (End a giveaway now and pick winners) • \`${cmdPrefix()}ge\``,

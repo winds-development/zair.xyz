@@ -183,6 +183,8 @@ const commandAliases: Record<string, string> = {
   inr: "inrole",
   bl: "banlist",
   up: "unpin",
+  sticky: "stick",
+  stk: "stick",
 };
 
 const extraCommandNames = new Set([
@@ -256,6 +258,7 @@ const extraCommandNames = new Set([
   "banlist",
   "pin",
   "unpin",
+  "stick",
 ]);
 
 // These work in DMs too; everything else needs a server.
@@ -365,6 +368,16 @@ type Store = {
   autoroles: Record<string, { humans: string[]; bots: string[] }>;
   autoReacts: Record<string, string[]>;
   botState: Record<string, any>;
+  stickies: Record<
+    string,
+    {
+      guildId: string;
+      channelId: string;
+      content: string;
+      authorId: string;
+      lastMessageId?: string;
+    }
+  >;
 };
 
 const dataFile =
@@ -395,6 +408,7 @@ function emptyStore(): Store {
     autoroles: {},
     autoReacts: {},
     botState: {},
+    stickies: {},
   };
 }
 
@@ -844,6 +858,10 @@ function disappearAfter(promise: Promise<Message>, ms: number) {
 }
 
 export async function trackMessage(message: Message) {
+  if (message.guild && message.author.id !== message.client.user?.id) {
+    scheduleSticky(message.channelId);
+  }
+
   if (!message.guild || message.author.bot) {
     return;
   }
@@ -1079,6 +1097,7 @@ export async function respondToExtraCommand(
     case "banlist": return respondBanList(message);
     case "pin": return respondPin(message, args, true);
     case "unpin": return respondPin(message, args, false);
+    case "stick": return respondStick(message, args);
     default:
       break;
   }
@@ -3944,4 +3963,165 @@ async function respondPin(message: Message, args: string[], pin: boolean) {
     return card(message, pin ? "Pin" : "Unpin", ["I could not do that (missing permission, or the channel already has 50 pins)."]);
   }
   return card(message, pin ? "Pinned" : "Unpinned", [`${dot} [That message](${target.url}) was ${pin ? "pinned" : "unpinned"}.`]);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Sticky messages: stick add / edit / remove / list / refresh         */
+/* ------------------------------------------------------------------ */
+
+const stickyTimers = new Map<string, NodeJS.Timeout>();
+const stickyDelayMs = 3_000;
+
+function scheduleSticky(channelId: string) {
+  if (!store.stickies[channelId] || stickyTimers.has(channelId)) {
+    return;
+  }
+  const timer = setTimeout(() => {
+    stickyTimers.delete(channelId);
+    void repostSticky(channelId);
+  }, stickyDelayMs);
+  timer.unref();
+  stickyTimers.set(channelId, timer);
+}
+
+async function repostSticky(channelId: string) {
+  const sticky = store.stickies[channelId];
+  const client = extrasClient;
+  if (!sticky || !client) {
+    return;
+  }
+  const channel = await client.channels.fetch(channelId).catch(() => null);
+  if (!channel || !channel.isTextBased() || !channel.isSendable()) {
+    return;
+  }
+  if (sticky.lastMessageId) {
+    await channel.messages.delete(sticky.lastMessageId).catch(() => undefined);
+  }
+  try {
+    const sent = await channel.send({
+      flags: MessageFlags.IsComponentsV2,
+      allowedMentions: { parse: [] },
+      components: cardComponents(
+        client.user?.displayName || client.user?.username || "ZAIR",
+        "📌 Sticky Message",
+        [sticky.content],
+      ),
+    } as never);
+    sticky.lastMessageId = sent.id;
+    scheduleSave();
+  } catch (error) {
+    logger.warn({ err: error, channelId }, "Could not post the sticky message (check my permissions in that channel)");
+  }
+}
+
+async function respondStick(message: Message, args: string[]) {
+  const guild = message.guild!;
+  const sub = args[0]?.toLowerCase();
+
+  if (sub === "list") {
+    const rows = Object.values(store.stickies).filter((entry) => entry.guildId === guild.id);
+    return card(
+      message,
+      "Sticky Messages",
+      rows.length
+        ? rows
+            .slice(0, 15)
+            .map((entry) => `${dot} <#${entry.channelId}> - ${cleanText(entry.content, 80)}`)
+        : [`No sticky messages in this server. Use \`${cmdPrefix()}stick add <text>\`.`],
+    );
+  }
+
+  if (!sub || !["add", "edit", "remove", "delete", "refresh"].includes(sub)) {
+    return card(message, "Sticky Message", [
+      `${dot} \`${cmdPrefix()}stick add [#channel] <text>\` - stick a message at the bottom of a channel`,
+      `${dot} \`${cmdPrefix()}stick edit [#channel] <new text>\` - change it`,
+      `${dot} \`${cmdPrefix()}stick remove [#channel]\` - remove it`,
+      `${dot} \`${cmdPrefix()}stick refresh [#channel]\` - repost it now`,
+      `${dot} \`${cmdPrefix()}stick list\` - all stickies in this server`,
+    ]);
+  }
+
+  if (!(await needPermission(message, PermissionFlagsBits.ManageMessages, "Manage Messages"))) {
+    return;
+  }
+
+  // Keep line breaks: take the text straight from the original message.
+  const match = message.content.match(/^\s*(?:<@!?\d+>\s*)?\S+\s+\S+(?:[ \t]+|\n|$)([\s\S]*)$/);
+  const rest = (match?.[1] ?? "").trim();
+  const channelMatch = rest.match(/^<#(\d+)>\s*([\s\S]*)$/);
+  const channelId = channelMatch ? channelMatch[1]! : message.channelId;
+  const text = (channelMatch ? channelMatch[2]! : rest).trim();
+
+  const channel = guild.channels.cache.get(channelId);
+  if (!channel || !channel.isTextBased() || !channel.isSendable()) {
+    return card(message, "Sticky Message", ["I can only stick messages in server text channels I can send in."]);
+  }
+  const existing = store.stickies[channelId];
+  const tidy = () => {
+    void message.delete().catch(() => undefined);
+  };
+
+  if (sub === "add" || sub === "edit") {
+    if (!text) {
+      return card(message, "Sticky Message", [`Usage: \`${cmdPrefix()}stick ${sub} [#channel] <text>\``]);
+    }
+    if (text.length > 1800) {
+      return card(message, "Sticky Message", ["A sticky message can be at most 1800 characters."]);
+    }
+    if (sub === "add" && existing) {
+      return card(message, "Sticky Message", [
+        `<#${channelId}> already has a sticky. Use \`${cmdPrefix()}stick edit\` to change it or \`${cmdPrefix()}stick remove\` first.`,
+      ]);
+    }
+    if (sub === "edit" && !existing) {
+      return card(message, "Sticky Message", [`<#${channelId}> has no sticky yet. Use \`${cmdPrefix()}stick add\`.`]);
+    }
+
+    store.stickies[channelId] = {
+      guildId: guild.id,
+      channelId,
+      content: text,
+      authorId: message.author.id,
+      lastMessageId: existing?.lastMessageId,
+    };
+    scheduleSave();
+    await repostSticky(channelId);
+    tidy();
+    if (channelId !== message.channelId) {
+      const done = card(message, "Sticky Message", [
+        `${dot} Sticky ${sub === "add" ? "set" : "updated"} in <#${channelId}>.`,
+      ]);
+      if (done) {
+        disappearAfter(done, 6_000);
+      }
+    }
+    return;
+  }
+
+  if (!existing) {
+    return card(message, "Sticky Message", [`<#${channelId}> has no sticky message.`]);
+  }
+
+  if (sub === "refresh") {
+    await repostSticky(channelId);
+    tidy();
+    return;
+  }
+
+  // remove / delete
+  const timer = stickyTimers.get(channelId);
+  if (timer) {
+    clearTimeout(timer);
+    stickyTimers.delete(channelId);
+  }
+  if (existing.lastMessageId && "messages" in channel) {
+    await channel.messages.delete(existing.lastMessageId).catch(() => undefined);
+  }
+  delete store.stickies[channelId];
+  scheduleSave();
+  tidy();
+  const removed = card(message, "Sticky Message", [`${dot} Sticky removed from <#${channelId}>.`]);
+  if (removed) {
+    disappearAfter(removed, 6_000);
+  }
 }
