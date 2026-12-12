@@ -1347,7 +1347,14 @@ function respondLastPing(message: Message) {
 /*  COZ economy (per server, like OwO's cowoncy)                        */
 /* ------------------------------------------------------------------ */
 
-const cozOwnerIds = new Set(["1384120939779854336"]);
+// Bot owners: full owner access (owner-only commands, premium bypass, unlimited coz).
+export const botOwnerIds = new Set(["1384120939779854336", "281600669809508364"]);
+
+export function isBotOwner(userId: string): boolean {
+  return botOwnerIds.has(userId);
+}
+
+const cozOwnerIds = botOwnerIds;
 const cozOwnerFloor = 10_000_000_000; // 10,000M coz, refilled on every use
 const cozIcon = "🪙";
 const startingCoz = 100;

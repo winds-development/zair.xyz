@@ -41,6 +41,7 @@ import {
   setPremiumLookup,
   getPrefix,
   initExtras,
+  isBotOwner,
   isExtraCommand,
   prefixContext,
   resolveCommandAlias,
@@ -2570,7 +2571,7 @@ function restoreBotState() {
 }
 
 function activePremiumTier(userId: string): number | null {
-  if (userId === botOwnerUserId) {
+  if (isBotOwner(userId)) {
     return 3;
   }
   const grant = premiumGrants.get(userId);
@@ -2613,7 +2614,7 @@ function restorePremium(client: Client) {
 }
 
 function hasNoPrefixAccess(userId: string) {
-  if (userId === botOwnerUserId) {
+  if (isBotOwner(userId)) {
     return true;
   }
 
@@ -2639,7 +2640,7 @@ function updateNoPrefixForPremium(userId: string, grant: PremiumGrant) {
 }
 
 async function respondToPremiumActivate(message: Message, args: string[]) {
-  if (message.author.id !== botOwnerUserId) {
+  if (!isBotOwner(message.author.id)) {
     return;
   }
 
@@ -2699,7 +2700,7 @@ async function respondToPremiumActivate(message: Message, args: string[]) {
 }
 
 async function respondToPremiumRemove(message: Message, args: string[]) {
-  if (message.author.id !== botOwnerUserId) {
+  if (!isBotOwner(message.author.id)) {
     return;
   }
 
@@ -2733,7 +2734,7 @@ async function respondToPremiumRemove(message: Message, args: string[]) {
 }
 
 async function respondToNoPrefixCommand(message: Message, args: string[]) {
-  if (message.author.id !== botOwnerUserId) {
+  if (!isBotOwner(message.author.id)) {
     return;
   }
 
