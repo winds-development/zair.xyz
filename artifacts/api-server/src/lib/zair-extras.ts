@@ -6,7 +6,9 @@ import { hostname } from "node:os";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import {
+  AuditLogEvent,
   ChannelType,
+  EmbedBuilder,
   Events,
   MessageFlags,
   PermissionFlagsBits,
@@ -185,6 +187,8 @@ const commandAliases: Record<string, string> = {
   up: "unpin",
   sticky: "stick",
   stk: "stick",
+  log: "logs",
+  lg: "logs",
 };
 
 const extraCommandNames = new Set([
@@ -259,6 +263,7 @@ const extraCommandNames = new Set([
   "pin",
   "unpin",
   "stick",
+  "logs",
 ]);
 
 // These work in DMs too; everything else needs a server.
@@ -368,6 +373,10 @@ type Store = {
   autoroles: Record<string, { humans: string[]; bots: string[] }>;
   autoReacts: Record<string, string[]>;
   botState: Record<string, any>;
+  logConfigs: Record<
+    string,
+    { categoryId: string; channels: Record<string, string>; disabled: string[] }
+  >;
   stickies: Record<
     string,
     {
@@ -409,6 +418,7 @@ function emptyStore(): Store {
     autoReacts: {},
     botState: {},
     stickies: {},
+    logConfigs: {},
   };
 }
 
@@ -696,6 +706,7 @@ async function detectInviter(guild: Guild): Promise<InviterRecord> {
 
 export async function initExtras(client: Client) {
   extrasClient = client;
+  registerLogEvents(client);
   await loadStore();
 
   for (const reminder of store.reminders) {
@@ -1098,6 +1109,7 @@ export async function respondToExtraCommand(
     case "pin": return respondPin(message, args, true);
     case "unpin": return respondPin(message, args, false);
     case "stick": return respondStick(message, args);
+    case "logs": return respondLogs(message, args);
     default:
       break;
   }
@@ -4131,4 +4143,546 @@ async function respondStick(message: Message, args: string[]) {
   if (removed) {
     disappearAfter(removed, 6_000);
   }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Logs: -logs setup (ZAIR-ROOM category with colored log channels)     */
+/* ------------------------------------------------------------------ */
+
+const logTypes = ["member", "message", "voice", "server", "channel", "role", "mod"] as const;
+type LogType = (typeof logTypes)[number];
+
+const logChannelNames: Record<LogType, string> = {
+  member: "member-logs",
+  message: "message-logs",
+  voice: "voice-logs",
+  server: "server-logs",
+  channel: "channel-logs",
+  role: "role-logs",
+  mod: "mod-logs",
+};
+
+const logColors = {
+  green: 0x57f287,
+  red: 0xed4245,
+  yellow: 0xfee75c,
+  blue: 0x3498db,
+  orange: 0xe67e22,
+  purple: 0x9b59b6,
+  darkRed: 0x992d22,
+};
+
+function logsEnabled(guildId: string | undefined, type: LogType) {
+  if (!guildId) {
+    return false;
+  }
+  const config = store.logConfigs[guildId];
+  return Boolean(config && config.channels[type] && !config.disabled.includes(type));
+}
+
+function isLogChannel(guildId: string, channelId: string) {
+  const config = store.logConfigs[guildId];
+  return Boolean(config && Object.values(config.channels).includes(channelId));
+}
+
+function trunc(text: string | null | undefined, max = 1000) {
+  const value = (text ?? "").replace(/@(everyone|here)/g, "@\u200b$1");
+  return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
+function logEmbed(title: string, color: number, lines: string[], thumbnail?: string | null) {
+  const label =
+    extrasClient?.user?.displayName || extrasClient?.user?.username || "ZAIR";
+  const embed = new EmbedBuilder()
+    .setTitle(title)
+    .setColor(color)
+    .setDescription(lines.filter((line) => line !== "").join("\n").slice(0, 4000))
+    .setFooter({ text: `${label} Logs` })
+    .setTimestamp();
+  if (thumbnail) {
+    embed.setThumbnail(thumbnail);
+  }
+  return embed;
+}
+
+async function sendLog(guild: Guild | null | undefined, type: LogType, embed: EmbedBuilder) {
+  if (!guild || !logsEnabled(guild.id, type)) {
+    return;
+  }
+  const channelId = store.logConfigs[guild.id]!.channels[type]!;
+  const channel = guild.channels.cache.get(channelId);
+  if (!channel || !channel.isTextBased() || !channel.isSendable()) {
+    return;
+  }
+  try {
+    await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+  } catch (error) {
+    logger.warn({ err: error, guildId: guild.id, type }, "Could not send a log message (check my permissions in the log channel)");
+  }
+}
+
+async function auditEntry(guild: Guild, type: AuditLogEvent, targetId: string) {
+  await new Promise((resolve) => setTimeout(resolve, 1_200));
+  try {
+    const logs = await guild.fetchAuditLogs({ type, limit: 6 });
+    return (
+      logs.entries.find(
+        (entry) => (entry.target as { id?: string } | null)?.id === targetId && Date.now() - entry.createdTimestamp < 20_000,
+      ) ?? null
+    );
+  } catch {
+    return null; // needs the View Audit Log permission
+  }
+}
+
+function who(user: { id: string } | null | undefined) {
+  return user ? `<@${user.id}> (\`${user.id}\`)` : "Unknown";
+}
+
+function permissionNames(bitfield: Readonly<{ toArray: () => string[] }>) {
+  return bitfield.toArray();
+}
+
+function overwriteSignature(channel: any) {
+  const cache = channel.permissionOverwrites?.cache;
+  return cache
+    ? [...cache.values()]
+        .map((entry: any) => `${entry.id}:${entry.allow.bitfield}:${entry.deny.bitfield}`)
+        .sort()
+        .join("|")
+    : "";
+}
+
+function registerLogEvents(client: Client) {
+  const safe =
+    <T extends unknown[]>(handler: (...args: T) => Promise<void> | void) =>
+    (...args: T) => {
+      Promise.resolve()
+        .then(() => handler(...args))
+        .catch((error) => logger.warn({ err: error }, "A log event handler failed"));
+    };
+
+  /* ---------------- member-logs ---------------- */
+  client.on(Events.GuildMemberAdd, safe(async (member) => {
+    if (!logsEnabled(member.guild.id, "member")) return;
+    await sendLog(member.guild, "member", logEmbed("Member Joined", logColors.green, [
+      `**User:** ${member} (\`${member.id}\`)`,
+      `**Account Created:** <t:${unix(member.user.createdTimestamp)}:F>`,
+      `**Account Age:** <t:${unix(member.user.createdTimestamp)}:R>`,
+      `**Member Count:** ${member.guild.memberCount}`,
+    ], member.user.displayAvatarURL({ size: 256 })));
+  }));
+
+  client.on(Events.GuildMemberRemove, safe(async (member) => {
+    const guild = member.guild;
+    if (logsEnabled(guild.id, "member")) {
+      const roles = member.roles?.cache
+        ?.filter((role) => role.id !== guild.id)
+        .map((role) => `<@&${role.id}>`)
+        .slice(0, 10);
+      await sendLog(guild, "member", logEmbed("Member Left", logColors.red, [
+        `**User:** <@${member.id}> (\`${member.id}\`) ${member.user ? `- ${cleanText(member.user.username, 40)}` : ""}`,
+        member.joinedTimestamp ? `**Joined:** <t:${unix(member.joinedTimestamp)}:R>` : "",
+        roles?.length ? `**Roles:** ${roles.join(" ")}` : "",
+        `**Member Count:** ${guild.memberCount}`,
+      ], member.user?.displayAvatarURL({ size: 256 })));
+    }
+    if (logsEnabled(guild.id, "mod")) {
+      const kick = await auditEntry(guild, AuditLogEvent.MemberKick, member.id);
+      if (kick) {
+        await sendLog(guild, "mod", logEmbed("Member Kicked", logColors.orange, [
+          `**User:** <@${member.id}> (\`${member.id}\`)`,
+          `**Moderator:** ${who(kick.executor)}`,
+          `**Reason:** ${cleanText(kick.reason ?? "No reason given", 200)}`,
+        ], member.user?.displayAvatarURL({ size: 256 })));
+      }
+    }
+  }));
+
+  client.on(Events.GuildMemberUpdate, safe(async (oldMember, newMember) => {
+    if (oldMember.partial) return;
+    const guild = newMember.guild;
+
+    if (oldMember.nickname !== newMember.nickname && logsEnabled(guild.id, "member")) {
+      await sendLog(guild, "member", logEmbed("Nickname Updated", logColors.yellow, [
+        `**User:** ${newMember} (\`${newMember.id}\`)`,
+        `**Before:** ${trunc(oldMember.nickname ?? oldMember.user.username, 100)}`,
+        `**After:** ${trunc(newMember.nickname ?? newMember.user.username, 100)}`,
+      ], newMember.user.displayAvatarURL({ size: 256 })));
+    }
+
+    if (logsEnabled(guild.id, "role")) {
+      const added = newMember.roles.cache.filter((role) => !oldMember.roles.cache.has(role.id));
+      const removed = oldMember.roles.cache.filter((role) => !newMember.roles.cache.has(role.id));
+      if (added.size || removed.size) {
+        await sendLog(guild, "role", logEmbed("Member Roles Updated", logColors.blue, [
+          `**User:** ${newMember} (\`${newMember.id}\`)`,
+          added.size ? `**Added:** ${added.map((role) => `<@&${role.id}>`).join(" ")}` : "",
+          removed.size ? `**Removed:** ${removed.map((role) => `<@&${role.id}>`).join(" ")}` : "",
+        ], newMember.user.displayAvatarURL({ size: 256 })));
+      }
+    }
+
+    if (logsEnabled(guild.id, "mod")) {
+      const before = oldMember.communicationDisabledUntilTimestamp;
+      const after = newMember.communicationDisabledUntilTimestamp;
+      if (after && after > Date.now() && after !== before) {
+        const entry = await auditEntry(guild, AuditLogEvent.MemberUpdate, newMember.id);
+        await sendLog(guild, "mod", logEmbed("Member Timed Out", logColors.orange, [
+          `**User:** ${newMember} (\`${newMember.id}\`)`,
+          `**Until:** <t:${unix(after)}:F> (<t:${unix(after)}:R>)`,
+          entry ? `**Moderator:** ${who(entry.executor)}` : "",
+          entry?.reason ? `**Reason:** ${cleanText(entry.reason, 200)}` : "",
+        ], newMember.user.displayAvatarURL({ size: 256 })));
+      } else if (before && before > Date.now() && !after) {
+        await sendLog(guild, "mod", logEmbed("Timeout Removed", logColors.green, [
+          `**User:** ${newMember} (\`${newMember.id}\`)`,
+        ], newMember.user.displayAvatarURL({ size: 256 })));
+      }
+    }
+  }));
+
+  /* ---------------- mod-logs: bans ---------------- */
+  client.on(Events.GuildBanAdd, safe(async (ban) => {
+    if (!logsEnabled(ban.guild.id, "mod")) return;
+    const entry = await auditEntry(ban.guild, AuditLogEvent.MemberBanAdd, ban.user.id);
+    await sendLog(ban.guild, "mod", logEmbed("Member Banned", logColors.darkRed, [
+      `**User:** ${ban.user} (\`${ban.user.id}\`)`,
+      entry ? `**Moderator:** ${who(entry.executor)}` : "",
+      `**Reason:** ${cleanText(ban.reason ?? entry?.reason ?? "No reason given", 200)}`,
+    ], ban.user.displayAvatarURL({ size: 256 })));
+  }));
+
+  client.on(Events.GuildBanRemove, safe(async (ban) => {
+    if (!logsEnabled(ban.guild.id, "mod")) return;
+    const entry = await auditEntry(ban.guild, AuditLogEvent.MemberBanRemove, ban.user.id);
+    await sendLog(ban.guild, "mod", logEmbed("Member Unbanned", logColors.green, [
+      `**User:** ${ban.user} (\`${ban.user.id}\`)`,
+      entry ? `**Moderator:** ${who(entry.executor)}` : "",
+    ], ban.user.displayAvatarURL({ size: 256 })));
+  }));
+
+  /* ---------------- message-logs ---------------- */
+  client.on(Events.MessageDelete, safe(async (message) => {
+    if (!message.guild || message.author?.bot || isLogChannel(message.guild.id, message.channelId)) return;
+    if (!logsEnabled(message.guild.id, "message")) return;
+    const attachments = message.attachments?.size
+      ? message.attachments.map((file) => file.name ?? "file").slice(0, 5).join(", ")
+      : "";
+    await sendLog(message.guild, "message", logEmbed("Message Deleted", logColors.red, [
+      `**Author:** ${message.author ? `${message.author} (\`${message.author.id}\`)` : "Unknown (message was not cached)"}`,
+      `**Channel:** <#${message.channelId}>`,
+      `**Content:** ${message.content ? trunc(message.content) : "*(not cached or no text)*"}`,
+      attachments ? `**Attachments:** ${attachments}` : "",
+    ], message.author?.displayAvatarURL({ size: 256 })));
+  }));
+
+  client.on(Events.MessageUpdate, safe(async (oldMessage, newMessage) => {
+    if (!newMessage.guild || newMessage.author?.bot || !newMessage.author) return;
+    if (isLogChannel(newMessage.guild.id, newMessage.channelId)) return;
+    if (oldMessage.content == null || newMessage.content == null || oldMessage.content === newMessage.content) return;
+    if (!logsEnabled(newMessage.guild.id, "message")) return;
+    await sendLog(newMessage.guild, "message", logEmbed("Message Edited", logColors.orange, [
+      `**Author:** ${newMessage.author} (\`${newMessage.author.id}\`)`,
+      `**Channel:** <#${newMessage.channelId}> - [Jump](${newMessage.url})`,
+      `**Before:** ${trunc(oldMessage.content, 700)}`,
+      `**After:** ${trunc(newMessage.content, 700)}`,
+    ], newMessage.author.displayAvatarURL({ size: 256 })));
+  }));
+
+  client.on(Events.MessageBulkDelete, safe(async (messages, channel) => {
+    if (!("guild" in channel) || isLogChannel(channel.guild.id, channel.id)) return;
+    if (!logsEnabled(channel.guild.id, "message")) return;
+    await sendLog(channel.guild, "message", logEmbed("Messages Purged", logColors.darkRed, [
+      `**Channel:** <#${channel.id}>`,
+      `**Messages deleted:** ${messages.size}`,
+    ]));
+  }));
+
+  /* ---------------- voice-logs ---------------- */
+  client.on(Events.VoiceStateUpdate, safe(async (oldState, newState) => {
+    const guild = newState.guild;
+    const member = newState.member ?? oldState.member;
+    if (!member || member.user.bot || !logsEnabled(guild.id, "voice")) return;
+    const thumb = member.user.displayAvatarURL({ size: 256 });
+    const user = `**User:** ${member} (\`${member.id}\`)`;
+
+    if (!oldState.channelId && newState.channelId) {
+      await sendLog(guild, "voice", logEmbed("Joined Voice Channel", logColors.green, [user, `**Channel:** <#${newState.channelId}>`], thumb));
+    } else if (oldState.channelId && !newState.channelId) {
+      await sendLog(guild, "voice", logEmbed("Left Voice Channel", logColors.red, [user, `**Channel:** <#${oldState.channelId}>`], thumb));
+    } else if (oldState.channelId && newState.channelId && oldState.channelId !== newState.channelId) {
+      await sendLog(guild, "voice", logEmbed("Moved Voice Channel", logColors.blue, [user, `**From:** <#${oldState.channelId}>`, `**To:** <#${newState.channelId}>`], thumb));
+    } else if (oldState.serverMute !== newState.serverMute || oldState.serverDeaf !== newState.serverDeaf) {
+      const changes = [
+        oldState.serverMute !== newState.serverMute ? `**Server mute:** ${newState.serverMute ? "on" : "off"}` : "",
+        oldState.serverDeaf !== newState.serverDeaf ? `**Server deafen:** ${newState.serverDeaf ? "on" : "off"}` : "",
+      ];
+      await sendLog(guild, "voice", logEmbed("Voice State Updated", logColors.yellow, [user, `**Channel:** <#${newState.channelId}>`, ...changes], thumb));
+    }
+  }));
+
+  /* ---------------- server-logs ---------------- */
+  client.on(Events.GuildUpdate, safe(async (oldGuild, newGuild) => {
+    if (!logsEnabled(newGuild.id, "server")) return;
+    const changes: string[] = [];
+    if (oldGuild.name !== newGuild.name) changes.push(`**Name:** ${trunc(oldGuild.name, 80)} -> ${trunc(newGuild.name, 80)}`);
+    if (oldGuild.icon !== newGuild.icon) changes.push("**Icon** was changed");
+    if (oldGuild.banner !== newGuild.banner) changes.push("**Banner** was changed");
+    if (oldGuild.description !== newGuild.description) changes.push("**Description** was changed");
+    if (oldGuild.afkChannelId !== newGuild.afkChannelId) changes.push(`**AFK channel:** ${oldGuild.afkChannelId ? `<#${oldGuild.afkChannelId}>` : "none"} -> ${newGuild.afkChannelId ? `<#${newGuild.afkChannelId}>` : "none"}`);
+    if (oldGuild.verificationLevel !== newGuild.verificationLevel) changes.push(`**Verification level:** ${oldGuild.verificationLevel} -> ${newGuild.verificationLevel}`);
+    if (oldGuild.vanityURLCode !== newGuild.vanityURLCode) changes.push(`**Vanity URL:** ${oldGuild.vanityURLCode ?? "none"} -> ${newGuild.vanityURLCode ?? "none"}`);
+    if (oldGuild.ownerId !== newGuild.ownerId) changes.push(`**Owner:** <@${oldGuild.ownerId}> -> <@${newGuild.ownerId}>`);
+    if (changes.length === 0) return;
+    await sendLog(newGuild, "server", logEmbed("Server Updated", logColors.purple, changes, newGuild.iconURL({ size: 256 })));
+  }));
+
+  client.on(Events.GuildEmojiCreate, safe(async (emoji) => {
+    await sendLog(emoji.guild, "server", logEmbed("Emoji Created", logColors.green, [`**Emoji:** ${emoji} (\`:${emoji.name}:\`)`, `**ID:** \`${emoji.id}\``], emoji.imageURL()));
+  }));
+  client.on(Events.GuildEmojiDelete, safe(async (emoji) => {
+    await sendLog(emoji.guild, "server", logEmbed("Emoji Deleted", logColors.red, [`**Name:** \`:${emoji.name}:\``, `**ID:** \`${emoji.id}\``], emoji.imageURL()));
+  }));
+  client.on(Events.GuildEmojiUpdate, safe(async (oldEmoji, newEmoji) => {
+    if (oldEmoji.name === newEmoji.name) return;
+    await sendLog(newEmoji.guild, "server", logEmbed("Emoji Renamed", logColors.yellow, [`**Emoji:** ${newEmoji}`, `**Before:** \`:${oldEmoji.name}:\``, `**After:** \`:${newEmoji.name}:\``], newEmoji.imageURL()));
+  }));
+
+  client.on(Events.InviteCreate, safe(async (invite) => {
+    if (!invite.guild || !("channels" in invite.guild)) return;
+    await sendLog(invite.guild as Guild, "server", logEmbed("Invite Created", logColors.green, [
+      `**Code:** \`${invite.code}\``,
+      invite.channel ? `**Channel:** <#${invite.channel.id}>` : "",
+      invite.inviter ? `**Created by:** ${who(invite.inviter)}` : "",
+      `**Max uses:** ${invite.maxUses || "unlimited"}`,
+      invite.expiresTimestamp ? `**Expires:** <t:${unix(invite.expiresTimestamp)}:R>` : "**Expires:** never",
+    ]));
+  }));
+  client.on(Events.InviteDelete, safe(async (invite) => {
+    if (!invite.guild || !("channels" in invite.guild)) return;
+    await sendLog(invite.guild as Guild, "server", logEmbed("Invite Deleted", logColors.red, [
+      `**Code:** \`${invite.code}\``,
+      invite.channel ? `**Channel:** <#${invite.channel.id}>` : "",
+    ]));
+  }));
+
+  /* ---------------- channel-logs ---------------- */
+  client.on(Events.ChannelCreate, safe(async (channel) => {
+    if (!("guild" in channel) || !logsEnabled(channel.guild.id, "channel")) return;
+    const entry = await auditEntry(channel.guild, AuditLogEvent.ChannelCreate, channel.id);
+    await sendLog(channel.guild, "channel", logEmbed("Channel Created", logColors.green, [
+      `**Channel:** <#${channel.id}> (\`${channel.name}\`)`,
+      `**Type:** ${ChannelType[channel.type] ?? channel.type}`,
+      entry ? `**Created by:** ${who(entry.executor)}` : "",
+    ]));
+  }));
+
+  client.on(Events.ChannelDelete, safe(async (channel) => {
+    if (!("guild" in channel) || !logsEnabled(channel.guild.id, "channel")) return;
+    if (isLogChannel(channel.guild.id, channel.id)) return;
+    const entry = await auditEntry(channel.guild, AuditLogEvent.ChannelDelete, channel.id);
+    await sendLog(channel.guild, "channel", logEmbed("Channel Deleted", logColors.red, [
+      `**Name:** \`${channel.name}\` (\`${channel.id}\`)`,
+      `**Type:** ${ChannelType[channel.type] ?? channel.type}`,
+      entry ? `**Deleted by:** ${who(entry.executor)}` : "",
+    ]));
+  }));
+
+  client.on(Events.ChannelUpdate, safe(async (oldChannel, newChannel) => {
+    if (!("guild" in newChannel) || !("guild" in oldChannel) || !logsEnabled(newChannel.guild.id, "channel")) return;
+    const before: any = oldChannel;
+    const after: any = newChannel;
+    const changes: string[] = [];
+    if (before.name !== after.name) changes.push(`**Name:** \`${before.name}\` -> \`${after.name}\``);
+    if (before.topic !== after.topic) changes.push(`**Topic:** ${trunc(before.topic ?? "none", 150)} -> ${trunc(after.topic ?? "none", 150)}`);
+    if (before.nsfw !== after.nsfw) changes.push(`**NSFW:** ${before.nsfw} -> ${after.nsfw}`);
+    if (before.rateLimitPerUser !== after.rateLimitPerUser) changes.push(`**Slowmode:** ${before.rateLimitPerUser ?? 0}s -> ${after.rateLimitPerUser ?? 0}s`);
+    if (before.parentId !== after.parentId) changes.push(`**Category:** ${before.parent?.name ?? "none"} -> ${after.parent?.name ?? "none"}`);
+    if (overwriteSignature(before) !== overwriteSignature(after)) changes.push("**Permission overwrites** were changed");
+    if (changes.length === 0) return;
+    await sendLog(newChannel.guild, "channel", logEmbed("Channel Updated", logColors.yellow, [`**Channel:** <#${newChannel.id}>`, ...changes]));
+  }));
+
+  client.on(Events.ThreadCreate, safe(async (thread) => {
+    if (!thread.guild) return;
+    await sendLog(thread.guild, "channel", logEmbed("Thread Created", logColors.green, [`**Thread:** <#${thread.id}> (\`${thread.name}\`)`, thread.parentId ? `**Parent:** <#${thread.parentId}>` : ""]));
+  }));
+  client.on(Events.ThreadDelete, safe(async (thread) => {
+    if (!thread.guild) return;
+    await sendLog(thread.guild, "channel", logEmbed("Thread Deleted", logColors.red, [`**Thread:** \`${thread.name}\` (\`${thread.id}\`)`, thread.parentId ? `**Parent:** <#${thread.parentId}>` : ""]));
+  }));
+
+  /* ---------------- role-logs ---------------- */
+  client.on(Events.GuildRoleCreate, safe(async (role) => {
+    if (!logsEnabled(role.guild.id, "role")) return;
+    const entry = await auditEntry(role.guild, AuditLogEvent.RoleCreate, role.id);
+    await sendLog(role.guild, "role", logEmbed("Role Created", logColors.green, [
+      `**Role:** ${role} (\`${role.id}\`)`,
+      `**Color:** \`${role.hexColor}\``,
+      entry ? `**Created by:** ${who(entry.executor)}` : "",
+    ]));
+  }));
+
+  client.on(Events.GuildRoleDelete, safe(async (role) => {
+    if (!logsEnabled(role.guild.id, "role")) return;
+    const entry = await auditEntry(role.guild, AuditLogEvent.RoleDelete, role.id);
+    await sendLog(role.guild, "role", logEmbed("Role Deleted", logColors.red, [
+      `**Name:** \`${role.name}\` (\`${role.id}\`)`,
+      `**Color:** \`${role.hexColor}\``,
+      entry ? `**Deleted by:** ${who(entry.executor)}` : "",
+    ]));
+  }));
+
+  client.on(Events.GuildRoleUpdate, safe(async (oldRole, newRole) => {
+    if (!logsEnabled(newRole.guild.id, "role")) return;
+    const changes: string[] = [];
+    if (oldRole.name !== newRole.name) changes.push(`**Name:** \`${oldRole.name}\` -> \`${newRole.name}\``);
+    if (oldRole.hexColor !== newRole.hexColor) changes.push(`**Color:** \`${oldRole.hexColor}\` -> \`${newRole.hexColor}\``);
+    if (oldRole.hoist !== newRole.hoist) changes.push(`**Hoisted:** ${oldRole.hoist} -> ${newRole.hoist}`);
+    if (oldRole.mentionable !== newRole.mentionable) changes.push(`**Mentionable:** ${oldRole.mentionable} -> ${newRole.mentionable}`);
+    if (oldRole.permissions.bitfield !== newRole.permissions.bitfield) {
+      const before = permissionNames(oldRole.permissions);
+      const after = permissionNames(newRole.permissions);
+      const gained = after.filter((name) => !before.includes(name));
+      const lost = before.filter((name) => !after.includes(name));
+      if (gained.length) changes.push(`**Permissions added:** ${gained.slice(0, 12).join(", ")}`);
+      if (lost.length) changes.push(`**Permissions removed:** ${lost.slice(0, 12).join(", ")}`);
+    }
+    if (changes.length === 0) return;
+    await sendLog(newRole.guild, "role", logEmbed("Role Updated", logColors.yellow, [`**Role:** ${newRole} (\`${newRole.id}\`)`, ...changes]));
+  }));
+}
+
+/* ---------------- the -logs command ---------------- */
+
+function logTypeFromInput(text: string | undefined): LogType | "all" | null {
+  const value = text?.toLowerCase().replace(/-?logs?$/, "");
+  if (value === "all") return "all";
+  return (logTypes as readonly string[]).includes(value ?? "") ? (value as LogType) : null;
+}
+
+async function respondLogs(message: Message, args: string[]) {
+  const guild = message.guild!;
+  const sub = args[0]?.toLowerCase();
+  const config = store.logConfigs[guild.id];
+
+  if (sub === "status" || !sub) {
+    if (!config) {
+      return card(message, "Logs", [
+        "Logging is not set up in this server.",
+        `Use \`${cmdPrefix()}logs setup\` to create the **ZAIR-ROOM** category with all log channels.`,
+      ]);
+    }
+    return card(message, "Logs", [
+      ...logTypes.map((type) => {
+        const id = config.channels[type];
+        const on = !config.disabled.includes(type);
+        return `${dot} **${type}** - ${id ? `<#${id}>` : "missing"} - ${on ? "ON" : "OFF"}`;
+      }),
+      "",
+      `\`${cmdPrefix()}logs on/off <member|message|voice|server|channel|role|mod|all>\` • \`${cmdPrefix()}logs remove\` • \`${cmdPrefix()}logs delete\``,
+    ]);
+  }
+
+  if (!["setup", "on", "off", "remove", "delete"].includes(sub)) {
+    return card(message, "Logs", [
+      `${dot} \`${cmdPrefix()}logs setup\` - create the ZAIR-ROOM category and log channels`,
+      `${dot} \`${cmdPrefix()}logs status\` - show channels and what is on`,
+      `${dot} \`${cmdPrefix()}logs on/off <type|all>\` - turn one log type on or off`,
+      `${dot} \`${cmdPrefix()}logs remove\` - stop logging (keeps the channels)`,
+      `${dot} \`${cmdPrefix()}logs delete\` - stop logging and delete the channels`,
+    ]);
+  }
+
+  if (!(await needPermission(message, PermissionFlagsBits.ManageGuild, "Manage Server"))) {
+    return;
+  }
+
+  if (sub === "on" || sub === "off") {
+    const type = logTypeFromInput(args[1]);
+    if (!config || !type) {
+      return card(message, "Logs", [config ? "Choose a type: member, message, voice, server, channel, role, mod or all." : `Set logs up first with \`${cmdPrefix()}logs setup\`.`]);
+    }
+    const targets = type === "all" ? [...logTypes] : [type];
+    config.disabled = sub === "off"
+      ? [...new Set([...config.disabled, ...targets])]
+      : config.disabled.filter((entry) => !targets.includes(entry as LogType));
+    scheduleSave();
+    return card(message, "Logs", [`${dot} **${type}** logs turned **${sub.toUpperCase()}**.`]);
+  }
+
+  if (sub === "remove" || sub === "delete") {
+    if (!config) {
+      return card(message, "Logs", ["Logging is not set up in this server."]);
+    }
+    if (sub === "delete") {
+      for (const id of [...Object.values(config.channels), config.categoryId]) {
+        await guild.channels.cache.get(id)?.delete(`Logs deleted by ${message.author.tag}`).catch(() => undefined);
+      }
+    }
+    delete store.logConfigs[guild.id];
+    scheduleSave();
+    return card(message, "Logs", [
+      sub === "delete"
+        ? `${dot} Logging stopped and the ZAIR-ROOM channels were deleted.`
+        : `${dot} Logging stopped. The channels were kept, you can delete them yourself.`,
+    ]);
+  }
+
+  // setup (also repairs missing channels)
+  const me = guild.members.me;
+  if (!me || !me.permissions.has(PermissionFlagsBits.ManageChannels)) {
+    return card(message, "Logs", ["I need the **Manage Channels** permission to create the log channels."]);
+  }
+
+  const view = PermissionFlagsBits.ViewChannel;
+  const overwrites = [
+    { id: guild.roles.everyone.id, deny: [view] },
+    {
+      id: me.id,
+      allow: [view, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks, PermissionFlagsBits.ReadMessageHistory],
+    },
+    { id: message.author.id, allow: [view, PermissionFlagsBits.ReadMessageHistory] },
+  ];
+
+  try {
+    let category = config ? guild.channels.cache.get(config.categoryId) : undefined;
+    if (!category) {
+      category = await guild.channels.create({
+        name: "ZAIR-ROOM",
+        type: ChannelType.GuildCategory,
+        permissionOverwrites: overwrites,
+        reason: `Logs set up by ${message.author.tag}`,
+      });
+    }
+    const channels: Record<string, string> = { ...(config?.channels ?? {}) };
+    for (const type of logTypes) {
+      if (channels[type] && guild.channels.cache.has(channels[type]!)) {
+        continue;
+      }
+      const created = await guild.channels.create({
+        name: logChannelNames[type],
+        type: ChannelType.GuildText,
+        parent: category.id,
+        permissionOverwrites: overwrites,
+        topic: `${type} logs by ZAIR`,
+        reason: `Logs set up by ${message.author.tag}`,
+      });
+      channels[type] = created.id;
+    }
+    store.logConfigs[guild.id] = { categoryId: category.id, channels, disabled: config?.disabled ?? [] };
+    scheduleSave();
+  } catch (error) {
+    logger.warn({ err: error }, "Logs setup failed");
+    return card(message, "Logs", ["I could not create the channels. Give me **Manage Channels** and make sure the server has free channel slots."]);
+  }
+
+  const saved = store.logConfigs[guild.id]!;
+  return card(message, "Logs", [
+    `${dot} Logging is ready in **ZAIR-ROOM** (only you and the bot can see it right now).`,
+    ...logTypes.map((type) => `${dot} ${type}: <#${saved.channels[type]}>`),
+    "",
+    "-# Add your mod roles to the ZAIR-ROOM category permissions so they can read the logs. For kick/ban/who-did-it info, give me **View Audit Log**.",
+  ]);
 }

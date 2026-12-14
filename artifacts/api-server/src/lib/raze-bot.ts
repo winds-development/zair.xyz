@@ -568,6 +568,7 @@ function buildCategoryDetails(): Record<
       `${whiteDotEmoji} \`${cmdPrefix()}banlist\` - (Show banned users, Ban Members) • \`${cmdPrefix()}bl\``,
       `${whiteDotEmoji} \`${cmdPrefix()}pin / ${cmdPrefix()}unpin\` - (Pin or unpin a replied message) • \`${cmdPrefix()}up\``,
       `${whiteDotEmoji} \`${cmdPrefix()}stick add/edit/remove <text>\` - (Keep a message stuck at the bottom of a channel, Manage Messages) • \`${cmdPrefix()}sticky\``,
+      `${whiteDotEmoji} \`${cmdPrefix()}logs setup\` - (Create the ZAIR-ROOM category with colored log channels, Manage Server) • \`${cmdPrefix()}logs status/on/off/remove\``,
       `${whiteDotEmoji} \`${cmdPrefix()}purge <1-100> [@user]\` - (Delete messages, Manage Messages) • \`${cmdPrefix()}clear\``,
       `${whiteDotEmoji} \`${cmdPrefix()}gstart <time> <winners> <prize>\` - (Start a giveaway, Manage Server) • \`${cmdPrefix()}gwy\``,
       `${whiteDotEmoji} \`${cmdPrefix()}gend <message id>\` - (End a giveaway now and pick winners) • \`${cmdPrefix()}ge\``,
@@ -5040,6 +5041,10 @@ export async function startRazeBot() {
       GatewayIntentBits.MessageContent,
       GatewayIntentBits.GuildInvites,
       GatewayIntentBits.GuildMessageReactions,
+      GatewayIntentBits.GuildVoiceStates,
+      GatewayIntentBits.GuildModeration,
+      (GatewayIntentBits as Record<string, number>)["GuildExpressions"] ??
+        GatewayIntentBits.GuildEmojisAndStickers,
     ],
     // Needed so reaction roles keep working on old (uncached) messages.
     partials: [Partials.Message, Partials.Channel, Partials.Reaction],
@@ -5492,7 +5497,7 @@ export async function startRazeBot() {
   }));
 
   logger.info(
-    { tokenLength: token.length, intents: "Guilds, GuildMessages, GuildMembers, MessageContent, GuildInvites, GuildMessageReactions" },
+    { tokenLength: token.length, intents: "Guilds, GuildMessages, GuildMembers, MessageContent, GuildInvites, GuildMessageReactions, GuildVoiceStates, GuildModeration, GuildExpressions" },
     "ZAIR connecting to the Discord gateway",
   );
   diagnostics.phase = "logging-in";
